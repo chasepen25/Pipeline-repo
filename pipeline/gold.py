@@ -1,11 +1,10 @@
 """
-gold.py  (Layer 3 of 3)
+gold.py
+Entry point for the Gold weather layer.
 
-Build the tables Tableau reads, partitioned by event_date.
-
-Gold has no watermark. USGS keeps revising earthquakes for a few days, so
-every run simply REBUILDS the last GOLD_REBUILD_DAYS days from Silver and
-overwrites those day partitions. Older days never change.
+Rebuilds the most recent GOLD_REBUILD_DAYS of weather data from Silver,
+overwrites the corresponding daily Gold partitions, and exports CSVs
+for Tableau.
 """
 
 import utils
@@ -15,20 +14,19 @@ log = utils.get_logger("gold")
 
 
 def main():
-    fs = utils.get_fs()
 
     days = gold_utils.days_to_rebuild()                # 1. which days to rebuild
-    silver = gold_utils.read_silver(fs, days)          # 2. read those days from Silver
+    silver = gold_utils.read_silver(days)         # 2. read those days from Silver
     if silver.empty:
         log.info("No Silver data for these days. Gold done.")
         return
 
-    for day, s in silver.groupby("event_date"):        # 3. build + overwrite each day
-        gold_utils.write_day(fs, day, s)
+    for day, s in silver.groupby("obs_date"):        # 3. build + overwrite each day
+        gold_utils.write_day(day, s)
 
-    gold_utils.export_csvs(fs)                         # 4. flat CSVs for Tableau
+    gold_utils.export_csvs()                      # 4. flat CSVs for Tableau
     log.info("Gold done.")
 
 
 if __name__ == "__main__":
-    utils.run(main, "gold")
+    utils.run(main, log)
