@@ -1,4 +1,4 @@
-"""Silver entry point: the step list only. The work happens in silver_utils.py."""
+"""Silver entry point the step list only. The work happens in silver_utils.py."""
 import pandas as pd
 
 from config import SILVER_WATERMARK

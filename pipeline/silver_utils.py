@@ -1,4 +1,4 @@
-"""Silver layer: turn new Bronze lines into one clean, typed, deduplicated row per location per hour."""
+"""Silver layer turn new Bronze lines into one clean typed deduplicated row per location per hour."""
 import pandas as pd
 
 from config import (
@@ -9,9 +9,9 @@ from utils import list_paths, read_jsonl, read_parquet, read_watermark, write_pa
 
 
 def read_new_bronze(log):
-    """Read only the Bronze lines this layer has not processed yet.
-    Folders older than the watermark's date and hour are skipped without being opened,
-    then each line is kept only if its load_ts is newer than the watermark."""
+    """Finds the Bronze data that hasn't been processed yet. 
+    It skips whole folders older than the last save point to keep it fast 
+    then in the folders it does open it only keeps lines loaded after that save point."""
     wm = read_watermark(SILVER_WATERMARK)
     log.info("Silver watermark (last Bronze load_ts processed): %s", wm.isoformat() if wm else "none")
     wm_date = f"{wm:%Y-%m-%d}" if wm else None
@@ -42,7 +42,8 @@ def read_new_bronze(log):
 
 
 def flatten(lines):
-    """Reshape Open-Meteo's parallel arrays (one list per field) into one row per location per hour."""
+    """Open Meteo gives each weather field as a separate list. This function puts them together 
+    so we get one normal row for each city and each hour with all the weather values side by side."""
     frames = []
     for rec in lines:
         hourly = rec.get("hourly", {})
@@ -63,28 +64,29 @@ def flatten(lines):
 
 
 def clean(df):
-    """Fix types, drop forecast hours, keep the newest version of each location-hour,
-    convert time to Mountain time, and add the derived columns the dashboard needs."""
+    """This is the main cleaning step that gets the data ready for Gold. It fixes data types 
+    removes future forecast hours keeps only the newest copy of each city and hour 
+    converts times to Mountain time and adds columns like freezing and icy risk."""
     df = df.copy()
 
-    # Types. Numbers are coerced first so an all-empty column in a small batch is still numeric.
+    # Make sure the number columns stay numbers even when a small batch has a column that's all empty
     df["time_utc"] = pd.to_datetime(df.pop("time"), utc=True)
     df["load_ts"] = pd.to_datetime(df["load_ts"], utc=True)
     for col in HOURLY_VARS + ["latitude", "longitude", "elevation_m"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["weather_code"] = df["weather_code"].astype("Int64")
 
-    # Keep only hours that had already happened when the data was loaded (no forecast rows).
+    # Make sure the number columns stay numbers even when a small batch has a column that's all empty
     df = df[df["time_utc"] <= df["load_ts"]].reset_index(drop=True)
 
-    # A re-fetched hour can come back revised: keep the newest load of each location-hour.
+    # If an hour gets pulled again with updated values keep only the latest version for each city and hour
     df = (
         df.sort_values("load_ts")
         .drop_duplicates(subset=SILVER_KEY, keep="last")
         .reset_index(drop=True)
     )
 
-    # Mountain time for the people reading the dashboard; partition keys come from it.
+    # Convert to Mountain time so the hours match local Utah time The Silver date and hour folders are based on this local time
     df["time_local"] = df["time_utc"].dt.tz_convert(LOCAL_TZ)
     df["obs_date"] = df["time_local"].dt.strftime("%Y-%m-%d")
     df["obs_hr"] = df["time_local"].dt.strftime("%H")
@@ -101,9 +103,9 @@ def clean(df):
 
 
 def write_silver(df, log):
-    """Overwrite only the hour partitions this batch touches.
-    For each one: read the existing file, add the new rows, keep the newest version of each
-    location-hour, and write the file back. Partitions not in this batch are left alone."""
+    """Only update the hour folders this batch affects. 
+    For each one merge the new rows into the existing file 
+    keep the latest copy of each city and hour and save it."""
     touched = 0
     for (obs_date, obs_hr), part in df.groupby(["obs_date", "obs_hr"]):
         path = f"{SILVER_DIR}/obs_date={obs_date}/obs_hr={obs_hr}/part-0.parquet"

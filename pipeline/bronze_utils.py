@@ -1,4 +1,4 @@
-"""Bronze layer: ask Open-Meteo for every hour since the last successful run and store the raw response."""
+"""Bronze layer ask Open-Meteo for every hour since the last successful run and store the raw response."""
 from datetime import timedelta
 
 import requests
@@ -25,9 +25,9 @@ def get_window(log):
 
 
 def call_api(start, end, load_time, log):
-    """Call Open-Meteo once for all locations and return one raw record per location.
-    Times are requested in GMT so nothing is ambiguous; Silver converts to Mountain time.
-    Each record is the API's object unchanged, plus our location name and load_ts."""
+    """makes one api reqwuest grabs all 8 cities together
+    Times are requested in GMT so no confusion Silver converts to Mountain time.
+    no change in data here just tag each citys record with its name and load time."""
     params = {
         "latitude": ",".join(str(lat) for _, lat, _ in LOCATIONS),
         "longitude": ",".join(str(lon) for _, _, lon in LOCATIONS),
@@ -41,7 +41,7 @@ def call_api(start, end, load_time, log):
     response.raise_for_status()
     data = response.json()
 
-    # One location comes back as a single object, several come back as a list.
+    # Open Meteo returns a list when we ask for multiple cities, and just one object if we only ask for one
     if isinstance(data, dict):
         data = [data]
     if len(data) != len(LOCATIONS):
@@ -58,9 +58,9 @@ def call_api(start, end, load_time, log):
 
 
 def write_bronze(records, load_time, log):
-    """Append this run's file under the load-time partition.
-    The file name carries the run's hour, minute and second, so two runs in the same hour
-    write two separate files instead of replacing each other."""
+    """Saves this run's data as a new file in the folder for the date and hour it was loaded. 
+    The file name includes the exact run time, down to the second, so two runs in the same hour 
+    each get their own file and don't overwrite each other."""
     path = (
         f"{BRONZE_DIR}/load_date={load_time:%Y-%m-%d}/load_hr={load_time:%H}/"
         f"weather_{load_time:%H%M%S}.jsonl"

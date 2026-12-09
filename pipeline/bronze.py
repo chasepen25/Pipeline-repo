@@ -1,4 +1,4 @@
-"""Bronze entry point: the step list only. The work happens in bronze_utils.py."""
+"""Bronze entry point the step list only. The work happens in bronze_utils.py."""
 from bronze_utils import call_api, get_window, write_bronze
 from config import BRONZE_WATERMARK
 from utils import get_logger, run, utc_now, write_watermark
