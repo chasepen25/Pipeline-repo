@@ -99,4 +99,15 @@ WEATHER_CODE_CATEGORIES = {
 }
 
 ### GOLD
-# (Gold settings go here.)
+
+### GOLD
+
+GOLD_REBUILD_DAYS = 3
+
+GOLD_TABLES = [
+    "city_daily_summary",
+    "utah_hourly_summary",
+    "city_weather_events",
+]
+
+GOLD_TABLEAU_DIR = "tableau"
