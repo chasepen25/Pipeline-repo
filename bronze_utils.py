@@ -24,28 +24,31 @@ def get_start_time(fs):
     return start
 
 
-def fetch_events(start):
-    """Ask USGS for every earthquake added OR changed since 'start'.
-    'updatedafter' is what makes revisions of old events show up too."""
+def fetch_weather(start, end, city):
+    """Request hourly weather data from Open-Meteo for each configured city."""
     params = {
-        "format": "geojson",
-        "updatedafter": utils.to_text(start),
-        "orderby": "time",
+        "latitude": city["latitude"],
+        "longitude": city["longitude"],
+        "hourly": ",".join(config.HOURLY_VARIABLES),
+        "start_hour": start.strftime("%Y-%m-%dT%H:00"),
+        "end_hour": end.strftime("%Y-%m-%dT%H:00"),
+        "timezone": config.TIMEZONE,
     }
-    response = requests.get(config.USGS_URL, params=params, timeout=60)
-    response.raise_for_status()                 # non-200 -> exception -> Airflow retry
-    events = response.json()["features"]
-    log.info("USGS returned %d events", len(events))
-    return events
+
+    response = requests.get(config.OPEN_METEO_URL, params=params, timeout=60)
+    response.raise_for_status()
+
+    weather = response.json()
+    hour_count = len(weather["hourly"]["time"])
+    log.info("Open-Meteo returned %d hourly records", hour_count)
+    return weather
 
 
-def write_events(fs, events, run_ts):
-    """Write the events, untouched except for a load_ts stamp, into this run's
-    partition folder:  bronze/usgs/load_date=YYYY-MM-DD/load_hr=HH/events_HHMMSS.jsonl
-    The file name carries the run time so two runs in the same hour never overwrite each other."""
-    for event in events:
-        event["load_ts"] = utils.to_text(run_ts)
+def write_weather(fs, weather, run_ts, city_name):
+    """Write the raw weather response with a load timestamp into this run's Bronze partition."""
+    weather["city"] = city_name
+    weather["load_ts"] = utils.to_text(run_ts)
     path = (f"{config.BRONZE_PATH}/load_date={run_ts:%Y-%m-%d}/load_hr={run_ts:%H}"
-            f"/events_{run_ts:%H%M%S}.jsonl")
-    utils.write_jsonl(fs, path, events)
-    log.info("Wrote %d lines to %s", len(events), path)
+            f"/weather_{city_name.replace(' ', '_')}_{run_ts:%H%M%S}.jsonl")
+    utils.write_jsonl(fs, path, [weather])
+    log.info("Wrote 1 weather record to %s", path)

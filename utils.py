@@ -8,7 +8,6 @@ Nothing in here knows about earthquakes.
 import json
 import logging
 from datetime import datetime, timezone
-
 import pandas as pd
 from adlfs import AzureBlobFileSystem
 
