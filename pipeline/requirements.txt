@@ -1,0 +1,5 @@
+requests
+pandas
+pyarrow
+python-dotenv
+azure-storage-file-datalake
