@@ -195,12 +195,12 @@ def write_day(day, s):
         log.info("Wrote %d rows to %s", len(df), path)
 
 
+
 def export_csvs():
     """Combine Gold Parquet partitions into one CSV per table for Tableau."""
     for table in config.GOLD_TABLES:
         frames = []
 
-        # Find every Parquet partition belonging to this Gold table.
         paths = utils.list_paths(
             config.GOLD_CONTAINER,
             table,
@@ -221,6 +221,13 @@ def export_csvs():
             continue
 
         full = pd.concat(frames, ignore_index=True)
+
+        # Make Mountain Time explicit in CSV exports.
+        if "time_local" in full.columns:
+            full["time_local"] = pd.to_datetime(
+                full["time_local"]
+            ).dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+
         csv_path = f"{config.GOLD_TABLEAU_DIR}/{table}.csv"
 
         utils.write_csv(config.GOLD_CONTAINER, csv_path, full)
