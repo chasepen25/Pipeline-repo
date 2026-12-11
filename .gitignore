@@ -1,0 +1,14 @@
+# Environment secrets
+.env
+**/.env
+
+# Python generated files
+__pycache__/
+*.py[cod]
+
+# Local virtual environments
+.venv/
+venv/
+
+# Mac generated files
+.DS_Store
