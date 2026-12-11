@@ -61,7 +61,7 @@ API_UNITS = {
     "precipitation_unit": "inch",
 }
 
-FIRST_RUN_LOOKBACK_HOURS = 24  # only used when no watermark exists yet
+FIRST_RUN_LOOKBACK_HOURS = 168  # only used when no watermark exists yet
 API_TIMEOUT_SECONDS = 60
 
 BRONZE_DIR = "openmeteo"
@@ -100,9 +100,7 @@ WEATHER_CODE_CATEGORIES = {
 
 ### GOLD
 
-### GOLD
-
-GOLD_REBUILD_DAYS = 3
+GOLD_REBUILD_DAYS = 7
 
 GOLD_TABLES = [
     "city_daily_summary",

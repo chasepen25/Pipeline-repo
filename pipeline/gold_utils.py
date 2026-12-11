@@ -109,23 +109,25 @@ def build_city_daily_summary(s):
 
 
 def build_utah_hourly_summary(s):
-    """Summarize weather conditions across all Utah cities for each UTC hour."""
-    hourly = s.groupby("time_utc", as_index=False).agg(
+    """Summarize hourly weather conditions separately for each Utah city."""
+    hourly = s.groupby(["location", "time_utc"], as_index=False).agg(
         obs_date=("obs_date", "first"),
         obs_hr=("obs_hr", "first"),
-        city_count=("location", "nunique"),
         avg_temperature_f=("temperature_2m", "mean"),
         min_temperature_f=("temperature_2m", "min"),
         max_temperature_f=("temperature_2m", "max"),
         avg_apparent_temperature_f=("apparent_temperature", "mean"),
-        avg_precipitation_in=("precipitation", "mean"),
+        total_precipitation_in=("precipitation", "sum"),
         total_snowfall_in=("snowfall", "sum"),
         max_wind_gust_mph=("wind_gusts_10m", "max"),
-        freezing_city_count=("is_freezing", "sum"),
-        icy_risk_city_count=("icy_risk", "sum"),
+        avg_wind_speed_mph=("wind_speed_10m", "mean"),
+        freezing_hours=("is_freezing", "sum"),
+        icy_risk_hours=("icy_risk", "sum"),
     )
 
-    return hourly.sort_values("time_utc").reset_index(drop=True)
+    return hourly.sort_values(
+        ["location", "time_utc"]
+    ).reset_index(drop=True)
 
 
 def build_city_weather_events(s):
