@@ -100,11 +100,11 @@ WEATHER_CODE_CATEGORIES = {
 
 ### GOLD
 
-GOLD_REBUILD_DAYS = 7
+GOLD_REBUILD_DAYS = 3
 
 GOLD_TABLES = [
+    "city_hourly_weather",
     "city_daily_summary",
-    "utah_hourly_summary",
     "city_weather_events",
 ]
 

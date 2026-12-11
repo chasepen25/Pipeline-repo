@@ -13,14 +13,42 @@ import utils
 log = utils.get_logger("gold")
 
 # Columns kept in the city-hour weather event table for dashboard filtering.
+HOURLY_COLUMNS = [
+    "location",
+    "time_local",
+    "obs_date",
+    "obs_hr",
+    "temperature_2m",
+    "relative_humidity_2m",
+    "dew_point_2m",
+    "apparent_temperature",
+    "precipitation_probability",
+    "precipitation",
+    "rain",
+    "snowfall",
+    "weather_code",
+    "weather_desc",
+    "weather_category",
+    "pressure_msl",
+    "surface_pressure",
+    "cloud_cover",
+    "visibility",
+    "wind_speed_10m",
+    "wind_direction_10m",
+    "wind_gusts_10m",
+    "is_freezing",
+    "icy_risk",
+    "feels_colder_by_f",
+]
 EVENT_COLUMNS = [
     "location",
     "time_local",
-    "time_utc",
     "obs_date",
     "obs_hr",
     "temperature_2m",
     "apparent_temperature",
+    "relative_humidity_2m",
+    "precipitation_probability",
     "precipitation",
     "rain",
     "snowfall",
@@ -34,6 +62,14 @@ EVENT_COLUMNS = [
     "feels_colder_by_f",
 ]
 
+
+def build_city_hourly_weather(s):
+    """Keep one hourly weather record for each Utah city."""
+    hourly = s[HOURLY_COLUMNS].copy()
+
+    return hourly.sort_values(
+        ["location", "time_local"]
+    ).reset_index(drop=True)
 
 
 def days_to_rebuild():
@@ -108,26 +144,6 @@ def build_city_daily_summary(s):
     return daily.sort_values(["obs_date", "location"]).reset_index(drop=True)
 
 
-def build_utah_hourly_summary(s):
-    """Summarize hourly weather conditions separately for each Utah city."""
-    hourly = s.groupby(["location", "time_utc"], as_index=False).agg(
-        obs_date=("obs_date", "first"),
-        obs_hr=("obs_hr", "first"),
-        avg_temperature_f=("temperature_2m", "mean"),
-        min_temperature_f=("temperature_2m", "min"),
-        max_temperature_f=("temperature_2m", "max"),
-        avg_apparent_temperature_f=("apparent_temperature", "mean"),
-        total_precipitation_in=("precipitation", "sum"),
-        total_snowfall_in=("snowfall", "sum"),
-        max_wind_gust_mph=("wind_gusts_10m", "max"),
-        avg_wind_speed_mph=("wind_speed_10m", "mean"),
-        freezing_hours=("is_freezing", "sum"),
-        icy_risk_hours=("icy_risk", "sum"),
-    )
-
-    return hourly.sort_values(
-        ["location", "time_utc"]
-    ).reset_index(drop=True)
 
 
 def build_city_weather_events(s):
@@ -156,13 +172,13 @@ def build_city_weather_events(s):
         "is_foggy",
     ]
 
-    return events.loc[mask, event_columns].reset_index(drop=True)
-
-
+    return events.loc[mask, event_columns].sort_values(
+        ["location", "time_local"]
+    ).reset_index(drop=True)
 
 BUILDERS = {
+    "city_hourly_weather": build_city_hourly_weather,
     "city_daily_summary": build_city_daily_summary,
-    "utah_hourly_summary": build_utah_hourly_summary,
     "city_weather_events": build_city_weather_events,
 }
 
