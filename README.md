@@ -12,7 +12,7 @@ Cities: Salt Lake City, Ogden, Logan, Provo, Park City, Tremonton, St. George, M
 | --- | --- | --- | --- |
 | Bronze | Open-Meteo API | Raw responses as `.jsonl`, one file per run | `load_date=` / `load_hr=` (UTC run time) |
 | Silver | New Bronze files | One clean row per city per hour, as Parquet | `obs_date=` / `obs_hr=` (Mountain time) |
-| Gold | Last 3 days of Silver | 3 dashboard tables as Parquet, plus one CSV each in `gold/tableau/` | `obs_date=` (Mountain time) |
+| Gold | Last 3 days of Silver | 3 Tableau tables as Parquet, plus one CSV each in `gold/tableau/` | `obs_date=` (Mountain time) |
 
 - **Bronze** asks the API for every hour since its last successful run (`start_hour` / `end_hour`), so a missed
   run is filled in by the next one. It only adds new files and never changes old ones.
@@ -22,6 +22,24 @@ Cities: Salt Lake City, Ogden, Logan, Provo, Park City, Tremonton, St. George, M
   `city_weather_events`.
 - Watermark files live in the `meta` container: `openmeteo_to_bronze.json` and `bronze_to_silver.json`.
   Each one moves forward only after that layer's write succeeds.
+
+## Tableau data and stakeholder
+
+**Stakeholder:** A Utah county road-maintenance planner prioritizing winter-weather monitoring.
+
+The Gold tables support these questions:
+
+1. Which cities and hours show snow, rain, fog, thunderstorms, or potential icy conditions?
+2. How do Utah-wide temperature, precipitation, and wind conditions change by hour?
+3. Which cities have the most freezing-risk hours and snowfall or rainfall by day?
+
+Connect Tableau to the flat CSVs in the Gold container's `tableau/` folder:
+
+- `utah_hourly_summary.csv` includes both `time_local` (Mountain wall-clock time for charts) and `time_utc`.
+- `city_daily_summary.csv` has one city-day row with temperature, precipitation, wind, freezing-hour, and icy-risk summaries.
+- `city_weather_events.csv` has notable city-hour weather conditions; cold temperature by itself is not an event.
+
+The source is Open-Meteo weather-model output, not measurements from local weather stations. Add that note visibly in Tableau. The icy-risk field is a simple model-based indicator, not a road-surface measurement or safety advisory.
 
 ## Files
 

@@ -1,24 +1,76 @@
-"""Silver entry point the step list only. The work happens in silver_utils.py."""
-import pandas as pd
 
-from config import SILVER_WATERMARK
-from silver_utils import clean, flatten, read_new_bronze, write_silver
-from utils import get_logger, run, write_watermark
+"""
+silver.py
+Layer 2 of 3: Bronze -> Silver.
 
-log = get_logger("silver")
+Flatten and clean hourly Open-Meteo weather data.
+Write standardized Parquet files partitioned by observation date and hour.
+"""
+
+import config
+import utils
+import silver_utils
+
+log = utils.get_logger("silver")
 
 
 def main():
-    lines = read_new_bronze(log)                        # 1. new Bronze lines since the watermark
-    if not lines:
-        log.info("No new Bronze lines; nothing to do")
+    # 1. Determine the UTC processing window.
+    start_hour, end_hour = silver_utils.get_processing_window()
+
+    log.info(
+        "Processing weather data from %s through %s",
+        start_hour,
+        end_hour,
+    )
+
+    # 2. Read Bronze records for the processing window.
+    raw = silver_utils.read_bronze_window(
+        start_hour,
+        end_hour,
+    )
+
+    if raw.empty:
+        log.info("No Bronze weather data found. Silver done.")
         return
-    df = clean(flatten(lines))                          # 2. reshape, type, dedupe, derive
-    write_silver(df, log)                               # 3. overwrite touched hour partitions
-    new_wm = max(pd.Timestamp(line["load_ts"]) for line in lines).to_pydatetime()
-    write_watermark(SILVER_WATERMARK, new_wm)           # 4. only now move the watermark forward
-    log.info("Watermark moved to %s", new_wm.isoformat())
+
+    # 3. Flatten nested hourly JSON into individual rows.
+    df = silver_utils.flatten(raw)
+
+    if df.empty:
+        log.info("No hourly weather records found. Silver done.")
+        return
+
+    # 4. Clean and standardize the weather records.
+    df = silver_utils.clean(
+        df,
+        start_hour,
+        end_hour,
+    )
+
+    if df.empty:
+        log.info("No valid weather records remain. Silver done.")
+        return
+
+    # 5. Remove duplicate location/hour records.
+    df = silver_utils.dedupe(df)
+
+    log.info("Prepared %d hourly weather records", len(df))
+
+    # 6. Write partitioned Silver Parquet files.
+    silver_utils.write_partitions(df)
+
+    # 7. Advance watermark only after successful writes.
+    utils.write_watermark(
+        config.SILVER_WATERMARK,
+        end_hour,
+    )
+
+    log.info(
+        "Silver completed. Watermark moved to %s.",
+        end_hour,
+    )
 
 
 if __name__ == "__main__":
-    run(main, log)
+    utils.run(main, log)

@@ -1,124 +1,297 @@
-"""Silver layer turn new Bronze lines into one clean typed deduplicated row per location per hour."""
+
+"""
+silver_utils.py
+Functions used only by the Silver layer.
+
+Flatten Bronze Open-Meteo JSON into clean, hourly weather records.
+"""
+
+from datetime import timedelta
+
 import pandas as pd
 
-from config import (
-    BRONZE_CONTAINER, BRONZE_DIR, FREEZING_F, HOURLY_VARS, LOCAL_TZ, SILVER_CONTAINER, SILVER_DIR,
-    SILVER_KEY, SILVER_WATERMARK, WEATHER_CODE_CATEGORIES, WEATHER_CODE_LABELS,
-)
-from utils import list_paths, read_jsonl, read_parquet, read_watermark, write_parquet
+import config
+import utils
+
+log = utils.get_logger("silver")
 
 
-def read_new_bronze(log):
-    """Finds the Bronze data that hasn't been processed yet. 
-    It skips whole folders older than the last save point to keep it fast 
-    then in the folders it does open it only keeps lines loaded after that save point."""
-    wm = read_watermark(SILVER_WATERMARK)
-    log.info("Silver watermark (last Bronze load_ts processed): %s", wm.isoformat() if wm else "none")
-    wm_date = f"{wm:%Y-%m-%d}" if wm else None
-    wm_hr = f"{wm:%H}" if wm else None
+# ---------- processing window ----------
 
-    files = []
-    for date_dir, is_dir in list_paths(BRONZE_CONTAINER, BRONZE_DIR):
-        if not is_dir or "load_date=" not in date_dir:
-            continue
-        load_date = date_dir.split("load_date=")[1]
-        if wm_date and load_date < wm_date:
-            continue
-        for path, path_is_dir in list_paths(BRONZE_CONTAINER, date_dir, recursive=True):
-            if path_is_dir or not path.endswith(".jsonl"):
-                continue
-            load_hr = path.split("load_hr=")[1][:2]
-            if wm_date and load_date == wm_date and load_hr < wm_hr:
-                continue
-            files.append(path)
-
-    lines = []
-    for path in sorted(files):
-        lines.extend(read_jsonl(BRONZE_CONTAINER, path))
-    if wm:
-        lines = [line for line in lines if pd.Timestamp(line["load_ts"]) > wm]
-    log.info("Bronze files read: %d | new lines: %d", len(files), len(lines))
-    return lines
-
-
-def flatten(lines):
-    """Open Meteo gives each weather field as a separate list. This function puts them together 
-    so we get one normal row for each city and each hour with all the weather values side by side."""
-    frames = []
-    for rec in lines:
-        hourly = rec.get("hourly", {})
-        if not hourly.get("time"):
-            continue
-        df = pd.DataFrame({"time": hourly["time"]})
-        for var in HOURLY_VARS:
-            df[var] = hourly.get(var, [None] * len(df))
-        df.insert(0, "location", rec["location"])
-        df.insert(1, "latitude", rec.get("latitude"))
-        df.insert(2, "longitude", rec.get("longitude"))
-        df.insert(3, "elevation_m", rec.get("elevation"))
-        df["load_ts"] = rec["load_ts"]
-        frames.append(df)
-    if not frames:
-        return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True)
-
-
-def clean(df):
-    """This is the main cleaning step that gets the data ready for Gold. It fixes data types 
-    removes future forecast hours keeps only the newest copy of each city and hour 
-    converts times to Mountain time and adds columns like freezing and icy risk."""
-    df = df.copy()
-
-    # Make sure the number columns stay numbers even when a small batch has a column that's all empty
-    df["time_utc"] = pd.to_datetime(df.pop("time"), utc=True)
-    df["load_ts"] = pd.to_datetime(df["load_ts"], utc=True)
-    for col in HOURLY_VARS + ["latitude", "longitude", "elevation_m"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["weather_code"] = df["weather_code"].astype("Int64")
-
-    # Make sure the number columns stay numbers even when a small batch has a column that's all empty
-    df = df[df["time_utc"] <= df["load_ts"]].reset_index(drop=True)
-
-    # If an hour gets pulled again with updated values keep only the latest version for each city and hour
-    df = (
-        df.sort_values("load_ts")
-        .drop_duplicates(subset=SILVER_KEY, keep="last")
-        .reset_index(drop=True)
+def get_processing_window():
+    """Determine the UTC window Silver needs to process."""
+    end_hour = utils.utc_now().replace(
+        minute=0, second=0, microsecond=0
     )
 
-    # Convert to Mountain time so the hours match local Utah time The Silver date and hour folders are based on this local time
-    df["time_local"] = df["time_utc"].dt.tz_convert(LOCAL_TZ)
+    watermark = utils.read_watermark(config.SILVER_WATERMARK)
+
+    if watermark is None:
+        start_hour = end_hour - timedelta(
+            hours=config.FIRST_RUN_LOOKBACK_HOURS
+        )
+        log.info("No Silver watermark. Starting with initial lookback.")
+    else:
+        start_hour = pd.Timestamp(watermark).to_pydatetime()
+
+        if start_hour.tzinfo is None:
+            start_hour = start_hour.replace(tzinfo=end_hour.tzinfo)
+
+        start_hour = start_hour.replace(
+            minute=0, second=0, microsecond=0
+        )
+
+    log.info(
+        "Silver processing window: %s through %s",
+        start_hour,
+        end_hour,
+    )
+
+    return start_hour, end_hour
+
+
+# ---------- Bronze reading ----------
+
+def read_bronze_window(start_hour, end_hour):
+    """Read Bronze JSONL files containing timestamps in the processing window."""
+    paths = utils.list_paths(
+        config.BRONZE_CONTAINER,
+        config.BRONZE_DIR,
+        recursive=True,
+    )
+
+    rows = []
+
+    for path, is_directory in paths:
+        if is_directory or not path.endswith(".jsonl"):
+            continue
+
+        records = utils.read_jsonl(
+            config.BRONZE_CONTAINER,
+            path,
+        )
+
+        for record in records:
+            hourly = record.get("hourly") or {}
+            times = hourly.get("time") or []
+
+            if not times:
+                continue
+
+            timestamps = pd.to_datetime(
+                times,
+                errors="coerce",
+                utc=True,
+            )
+
+            in_window = (
+                (timestamps >= pd.Timestamp(start_hour))
+                & (timestamps <= pd.Timestamp(end_hour))
+            ).any()
+
+            if in_window:
+                rows.append(record)
+
+    raw = pd.DataFrame(rows)
+
+    log.info("Read %d Bronze city records", len(raw))
+
+    return raw
+
+
+# ---------- flattening ----------
+
+def flatten(raw):
+    """Convert each city's hourly arrays into individual hourly rows."""
+    if raw.empty:
+        return pd.DataFrame()
+
+    frames = []
+
+    for _, record in raw.iterrows():
+        hourly = record.get("hourly")
+
+        if not isinstance(hourly, dict):
+            continue
+
+        times = hourly.get("time") or []
+
+        if not times:
+            continue
+
+        data = {"time_utc": times}
+
+        for column in config.HOURLY_VARS:
+            values = hourly.get(column)
+
+            if values is None:
+                data[column] = [None] * len(times)
+            elif len(values) == len(times):
+                data[column] = values
+            else:
+                raise ValueError(
+                    f"Hourly array length mismatch for "
+                    f"{record.get('location')}: {column}"
+                )
+
+        hourly_df = pd.DataFrame(data)
+
+        hourly_df["location"] = record.get("location")
+        hourly_df["latitude"] = record.get("latitude")
+        hourly_df["longitude"] = record.get("longitude")
+        hourly_df["elevation"] = record.get("elevation")
+        hourly_df["load_ts"] = record.get("load_ts")
+
+        frames.append(hourly_df)
+
+    if not frames:
+        return pd.DataFrame()
+
+    df = pd.concat(frames, ignore_index=True)
+
+    log.info("Flattened to %d hourly rows", len(df))
+
+    return df
+
+
+# ---------- cleaning ----------
+
+def clean(df, start_hour, end_hour):
+    """Standardize timestamps and types, and keep only the requested hours."""
+    if df.empty:
+        return df
+
+    df = df.copy()
+
+    df["time_utc"] = pd.to_datetime(
+        df["time_utc"],
+        errors="coerce",
+        utc=True,
+    )
+
+    df["load_ts"] = pd.to_datetime(
+        df["load_ts"],
+        errors="coerce",
+        utc=True,
+    )
+
+    df = df.dropna(subset=["location", "time_utc"])
+
+    start = pd.Timestamp(start_hour)
+    end = pd.Timestamp(end_hour)
+
+    # End hour is inclusive because Bronze requests it inclusively.
+    df = df[
+        (df["time_utc"] >= start)
+        & (df["time_utc"] <= end)
+    ].copy()
+
+    if df.empty:
+        return df
+
+    # Convert weather measurements to numeric values.
+    numeric_columns = [
+        column
+        for column in config.HOURLY_VARS
+        if column != "weather_code"
+    ]
+
+    for column in numeric_columns:
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce",
+        )
+
+    df["weather_code"] = pd.to_numeric(
+        df["weather_code"],
+        errors="coerce",
+    ).astype("Int64")
+
+    # Convert UTC timestamps to Mountain Time.
+    df["time_local"] = df["time_utc"].dt.tz_convert(
+        config.LOCAL_TZ
+    )
+
+    # Local-time partition fields.
     df["obs_date"] = df["time_local"].dt.strftime("%Y-%m-%d")
     df["obs_hr"] = df["time_local"].dt.strftime("%H")
 
-    # Derived columns.
-    df["weather_desc"] = df["weather_code"].map(WEATHER_CODE_LABELS).fillna("Unknown")
-    df["weather_category"] = df["weather_code"].map(WEATHER_CODE_CATEGORIES).fillna("Unknown")
-    df["is_freezing"] = (df["temperature_2m"] <= FREEZING_F).fillna(False).astype(bool)
-    df["icy_risk"] = (df["is_freezing"] & (df["precipitation"] > 0)).fillna(False).astype(bool)
-    df["feels_colder_by_f"] = (df["temperature_2m"] - df["apparent_temperature"]).round(1)
+    columns = [
+        "location",
+        "latitude",
+        "longitude",
+        "elevation",
+        "load_ts",
+        "time_utc",
+        "time_local",
+        "obs_date",
+        "obs_hr",
+    ] + config.HOURLY_VARS
 
-    front = ["location", "time_local", "time_utc", "obs_date", "obs_hr"]
-    return df[front + [c for c in df.columns if c not in front]]
+    df = df[columns]
+
+    log.info("Cleaned to %d hourly weather rows", len(df))
+
+    return df
 
 
-def write_silver(df, log):
-    """Only update the hour folders this batch affects. 
-    For each one merge the new rows into the existing file 
-    keep the latest copy of each city and hour and save it."""
-    touched = 0
-    for (obs_date, obs_hr), part in df.groupby(["obs_date", "obs_hr"]):
-        path = f"{SILVER_DIR}/obs_date={obs_date}/obs_hr={obs_hr}/part-0.parquet"
-        existing = read_parquet(SILVER_CONTAINER, path)
-        if existing is not None and not existing.empty:
-            part = pd.concat([existing, part], ignore_index=True)
-        part = (
-            part.sort_values("load_ts")
-            .drop_duplicates(subset=SILVER_KEY, keep="last")
-            .sort_values(SILVER_KEY)
-            .reset_index(drop=True)
+# ---------- deduplication ----------
+
+def dedupe(df):
+    """Keep the newest Bronze version of each city and UTC hour."""
+    if df.empty:
+        return df
+
+    return (
+        df.sort_values("load_ts", na_position="first")
+        .drop_duplicates(
+            subset=config.SILVER_KEY,
+            keep="last",
         )
-        write_parquet(SILVER_CONTAINER, path, part)
-        touched += 1
-    log.info("Silver partitions written: %d | rows in this batch: %d", touched, len(df))
-    return touched
+        .reset_index(drop=True)
+    )
+
+
+# ---------- Silver writing ----------
+
+def write_partitions(df):
+    """Merge new rows with existing Silver partitions and overwrite Parquet files."""
+    if df.empty:
+        log.info("No Silver partitions to write.")
+        return
+
+    for (obs_date, obs_hr), new_part in df.groupby(
+        ["obs_date", "obs_hr"]
+    ):
+        path = (
+            f"{config.SILVER_DIR}/"
+            f"obs_date={obs_date}/"
+            f"obs_hr={obs_hr}/"
+            "part-0.parquet"
+        )
+
+        existing = utils.read_parquet(
+            config.SILVER_CONTAINER,
+            path,
+        )
+
+        if existing is not None:
+            merged = pd.concat(
+                [existing, new_part],
+                ignore_index=True,
+            )
+            merged = dedupe(merged)
+        else:
+            merged = dedupe(new_part)
+
+        utils.write_parquet(
+            config.SILVER_CONTAINER,
+            path,
+            merged,
+        )
+
+        log.info(
+            "Wrote %d rows to %s",
+            len(merged),
+            path,
+        )

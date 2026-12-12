@@ -1,6 +1,10 @@
+
 """
 gold_utils.py
 Functions used only by the Gold layer.
+
+Build small, dashboard-ready weather tables from Silver data.
+Write partitioned Parquet files and flat CSV exports for Tableau.
 """
 
 from datetime import timedelta
@@ -12,198 +16,241 @@ import utils
 
 log = utils.get_logger("gold")
 
-# Columns kept in the city-hour weather event table for dashboard filtering.
-EVENT_COLUMNS = [
-    "location",
-    "time_local",
-    "time_utc",
-    "obs_date",
-    "obs_hr",
-    "temperature_2m",
-    "apparent_temperature",
-    "precipitation",
-    "rain",
-    "snowfall",
-    "wind_speed_10m",
-    "wind_gusts_10m",
-    "weather_code",
-    "weather_desc",
-    "weather_category",
-    "is_freezing",
-    "icy_risk",
-    "feels_colder_by_f",
-]
 
-
+# ---------- processing window ----------
 
 def days_to_rebuild():
-    """Return today and the previous rebuild days using Mountain Time."""
-    today = pd.Timestamp.now(tz=config.LOCAL_TZ).date()
+    """Return the previous three complete dates in Mountain Time."""
+    today = utils.utc_now().astimezone(
+        __import__("zoneinfo").ZoneInfo(config.LOCAL_TZ)
+    ).date()
+
     days = [
         (today - timedelta(days=i)).strftime("%Y-%m-%d")
-        for i in range(config.GOLD_REBUILD_DAYS)
+        for i in range(1, config.GOLD_REBUILD_DAYS + 1)
     ]
-    log.info("Rebuilding Gold for %s", days)
+
+    log.info("Rebuilding Gold for dates: %s", days)
     return days
 
 
-def read_silver(days):
-    """Read every Silver Parquet file belonging to the requested observation dates."""
+# ---------- Silver reading ----------
+
+def read_silver(fs, days):
+    """Read all Silver hourly Parquet files for the dates being rebuilt."""
     frames = []
 
-    # List all Silver files so we can select only the dates being rebuilt.
-    paths = utils.list_paths(
-        config.SILVER_CONTAINER,
-        config.SILVER_DIR,
-        recursive=True,
-    )
+    for day in days:
+        folder = (
+            f"{config.SILVER_DIR}/"
+            f"obs_date={day}"
+        )
 
-    for path, is_dir in paths:
-        if is_dir or not path.endswith(".parquet"):
-            continue
+        paths = utils.list_paths(
+            config.SILVER_CONTAINER,
+            folder,
+            recursive=True,
+        )
 
-        # Extract the Mountain Time date from the partition folder.
-        date_parts = [
-            part.split("=", 1)[1]
-            for part in path.split("/")
-            if part.startswith("obs_date=")
-        ]
+        for path, is_directory in paths:
+            if is_directory or not path.endswith(".parquet"):
+                continue
 
-        if not date_parts or date_parts[0] not in days:
-            continue
+            df = utils.read_parquet(
+                config.SILVER_CONTAINER,
+                path,
+            )
 
-        # Read this individual Parquet file from the Silver container.
-        df = utils.read_parquet(config.SILVER_CONTAINER, path)
-
-        if df is not None and not df.empty:
-            frames.append(df)
+            if df is not None and not df.empty:
+                frames.append(df)
 
     if not frames:
-        log.info("No Silver data found for the requested dates.")
+        log.info("No Silver data found for the rebuild dates.")
         return pd.DataFrame()
 
     silver = pd.concat(frames, ignore_index=True)
+
     log.info("Read %d Silver rows", len(silver))
+
     return silver
 
 
-# ---------- One function per Gold table. Each takes one day of Silver, returns one DataFrame ----------
-def build_city_daily_summary(s):
-    """Summarize daily weather conditions for each Utah city."""
-    daily = s.groupby(["obs_date", "location"], as_index=False).agg(
-        observation_count=("temperature_2m", "count"),
-        avg_temperature_f=("temperature_2m", "mean"),
-        min_temperature_f=("temperature_2m", "min"),
-        max_temperature_f=("temperature_2m", "max"),
-        avg_apparent_temperature_f=("apparent_temperature", "mean"),
-        total_precipitation_in=("precipitation", "sum"),
-        total_rain_in=("rain", "sum"),
-        total_snowfall_in=("snowfall", "sum"),
-        max_wind_gust_mph=("wind_gusts_10m", "max"),
-        avg_wind_speed_mph=("wind_speed_10m", "mean"),
-        freezing_hours=("is_freezing", "sum"),
-        icy_risk_hours=("icy_risk", "sum"),
+# ---------- Gold table builders ----------
+
+def build_city_hourly_temperature(s):
+    """Keep one temperature record per city and local hour for the dashboard."""
+    result = s[
+        ["location", "time_local", "temperature_2m"]
+    ].copy()
+
+    result = result.rename(
+        columns={"temperature_2m": "temperature_f"}
     )
 
-    return daily.sort_values(["obs_date", "location"]).reset_index(drop=True)
-
-
-def build_utah_hourly_summary(s):
-    """Summarize weather conditions across all Utah cities for each UTC hour."""
-    hourly = s.groupby("time_utc", as_index=False).agg(
-        obs_date=("obs_date", "first"),
-        obs_hr=("obs_hr", "first"),
-        city_count=("location", "nunique"),
-        avg_temperature_f=("temperature_2m", "mean"),
-        min_temperature_f=("temperature_2m", "min"),
-        max_temperature_f=("temperature_2m", "max"),
-        avg_apparent_temperature_f=("apparent_temperature", "mean"),
-        avg_precipitation_in=("precipitation", "mean"),
-        total_snowfall_in=("snowfall", "sum"),
-        max_wind_gust_mph=("wind_gusts_10m", "max"),
-        freezing_city_count=("is_freezing", "sum"),
-        icy_risk_city_count=("icy_risk", "sum"),
+    result = result.dropna(
+        subset=["location", "time_local", "temperature_f"]
     )
 
-    return hourly.sort_values("time_utc").reset_index(drop=True)
+    return result.sort_values(
+        ["location", "time_local"]
+    ).reset_index(drop=True)
 
 
-def build_city_weather_events(s):
-    """Identify city-hour observations with weather conditions worth highlighting."""
-    events = s.copy()
-
-    events["is_snowing"] = events["snowfall"].fillna(0) > 0
-    events["is_raining"] = events["rain"].fillna(0) > 0
-    events["is_thunderstorm"] = events["weather_category"].eq("Thunderstorm")
-    events["is_foggy"] = events["weather_category"].eq("Fog")
-
-    # Keep observations that have at least one notable weather condition.
-    mask = (
-        events["is_freezing"].fillna(False)
-        | events["icy_risk"].fillna(False)
-        | events["is_snowing"]
-        | events["is_raining"]
-        | events["is_thunderstorm"]
-        | events["is_foggy"]
+def build_weather_event_counts(s):
+    """Count hourly records in each weather category by city and local date."""
+    result = (
+        s.groupby(
+            ["location", "obs_date", "weather_category"],
+            as_index=False,
+        )
+        .size()
+        .rename(columns={"size": "event_count"})
     )
 
-    event_columns = EVENT_COLUMNS + [
-        "is_snowing",
-        "is_raining",
-        "is_thunderstorm",
-        "is_foggy",
+    return result[
+        ["location", "obs_date", "weather_category", "event_count"]
     ]
 
-    return events.loc[mask, event_columns].reset_index(drop=True)
+
+def build_utah_daily_kpis(s):
+    """Calculate statewide daily weather KPIs across all monitored cities."""
+    data = s.copy()
+
+    data["temperature_2m"] = pd.to_numeric(
+        data["temperature_2m"],
+        errors="coerce",
+    )
+
+    data["precipitation"] = pd.to_numeric(
+        data["precipitation"],
+        errors="coerce",
+    )
+
+    # Calculate each city's total precipitation for each local date.
+    city_precipitation = (
+        data.groupby(
+            ["obs_date", "location"],
+            as_index=False,
+        )["precipitation"]
+        .sum(min_count=1)
+    )
+
+    # Average the city-level daily totals to create a statewide average.
+    daily_precipitation = (
+        city_precipitation.groupby("obs_date")["precipitation"]
+        .mean()
+    )
+
+    daily = data.groupby("obs_date").agg(
+        avg_temperature_f=("temperature_2m", "mean"),
+        freezing_city_hours=(
+            "temperature_2m",
+            lambda values: (values < config.FREEZING_F).sum(),
+        ),
+        cities_monitored=("location", "nunique"),
+    )
+
+    daily["avg_daily_precipitation_in"] = daily_precipitation
+
+    return daily.reset_index()[
+        [
+            "obs_date",
+            "avg_temperature_f",
+            "freezing_city_hours",
+            "cities_monitored",
+            "avg_daily_precipitation_in",
+        ]
+    ]
 
 
+# ---------- weather category ----------
+
+def add_weather_category(s):
+    """Translate Open-Meteo weather codes into readable dashboard categories."""
+    result = s.copy()
+
+    result["weather_category"] = (
+        result["weather_code"]
+        .map(config.WEATHER_CODE_CATEGORIES)
+        .fillna("Unknown")
+    )
+
+    return result
+
+
+# ---------- Gold writing ----------
 
 BUILDERS = {
-    "city_daily_summary": build_city_daily_summary,
-    "utah_hourly_summary": build_utah_hourly_summary,
-    "city_weather_events": build_city_weather_events,
+    "city_hourly_temperature": build_city_hourly_temperature,
+    "weather_event_counts": build_weather_event_counts,
+    "utah_daily_kpis": build_utah_daily_kpis,
 }
 
 
-def write_day(day, s):
-    """Build every Gold table for one day and overwrite that day's partition."""
+def write_day(fs, day, s):
+    """Build and overwrite each Gold table's Parquet partition for one date."""
     for table in config.GOLD_TABLES:
         df = BUILDERS[table](s)
 
-        # Save the table using the observation date partition.
-        path = f"{table}/obs_date={day}/part-0.parquet"
+        path = (
+            f"{table}/"
+            f"obs_date={day}/"
+            "part-0.parquet"
+        )
 
-        utils.write_parquet(config.GOLD_CONTAINER, path, df)
+        utils.write_parquet(
+            config.GOLD_CONTAINER,
+            path,
+            df,
+        )
+
         log.info("Wrote %d rows to %s", len(df), path)
 
 
-def export_csvs():
-    """Combine Gold Parquet partitions into one CSV per table for Tableau."""
+def export_csvs(fs):
+    """Export one CSV per table using only the dates being rebuilt."""
+    days = days_to_rebuild()
+
     for table in config.GOLD_TABLES:
         frames = []
 
-        # Find every Parquet partition belonging to this Gold table.
         paths = utils.list_paths(
             config.GOLD_CONTAINER,
             table,
             recursive=True,
         )
 
-        for path, is_dir in paths:
-            if is_dir or not path.endswith(".parquet"):
+        for path, is_directory in paths:
+            if is_directory or not path.endswith(".parquet"):
                 continue
 
-            df = utils.read_parquet(config.GOLD_CONTAINER, path)
+            # Ignore partitions outside the three rebuild dates.
+            if not any(f"obs_date={day}/" in path for day in days):
+                continue
+
+            df = utils.read_parquet(
+                config.GOLD_CONTAINER,
+                path,
+            )
 
             if df is not None and not df.empty:
                 frames.append(df)
 
-        if not frames:
-            log.warning("No Gold Parquet data found for %s; skipping CSV export.", table)
-            continue
+        full = (
+            pd.concat(frames, ignore_index=True)
+            if frames
+            else pd.DataFrame()
+        )
 
-        full = pd.concat(frames, ignore_index=True)
-        csv_path = f"{config.GOLD_TABLEAU_DIR}/{table}.csv"
+        csv_path = (
+            f"{config.GOLD_TABLEAU_DIR}/"
+            f"{table}.csv"
+        )
 
-        utils.write_csv(config.GOLD_CONTAINER, csv_path, full)
+        utils.write_csv(
+            config.GOLD_CONTAINER,
+            csv_path,
+            full,
+        )
+
         log.info("Exported %d rows to %s", len(full), csv_path)
